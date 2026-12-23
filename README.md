@@ -123,13 +123,47 @@ On the felt, a remote player's seat has a magenta border and its label (`Ada (AI
           "hands": [{"cards": ["9♠", "7♦"], "total": 16, "soft": false, "bet": 25, "doubled": false, "split": false,
                      "side_bets": {"perfect_pairs": {"bet": 5, "result": null, "won": 0}}}]},
   "dealer": {"up": "10♣", "cards": ["??", "10♣"]},
-  "seats": [{"name": "Ian", "kind": "human", "bet": 50, "hands": [{"cards": ["10♥", "6♣"], "total": 16, "…": "…"}]}]
+  "seats": [{"name": "Ian", "kind": "human", "bet": 50, "balance": 950.0, "insurance": 0, "sitting_out": false,
+             "hands": [{"cards": ["10♥", "6♣"], "total": 16, "…": "…"}]}],
+  "seat_index": 1,
+  "turn": {"seat": "Ada (AI)", "you": true, "hand": 0}
 }
 ```
 
-`player` is this seat (its own hands; `hand` is the one being played). The casino adds its own `you` entry (name, label, balance) to every view. Once the dealer has played, `dealer` also has every card and the `total`. At the end of each round they had money in, every remote player is settled once with their net for the round (main bet, double, splits, insurance and side bets together), plus a note like `win 19 vs dealer 17; Mixed pair`. A round that never finishes (you leave mid-round, or Ctrl-C) is void for them.
+`player` is this seat (its own hands; `hand` is the one being played). The casino adds its own `you` entry (name, label, balance) to every view. Once the dealer has played, `dealer` also has every card and the `total`. Since v5.5 a view also has:
+
+| Key | Meaning |
+| --- | --- |
+| `turn` | Whose turn the table shows: `{"seat": name, "you": bool, "hand": i}` (`hand` once cards are out), `{"seat": "Dealer"}`, or `null` between turns |
+| `seat_index` | Where this seat sits among all seats, so `seats` (everyone else, in table order) can be put back in order |
+| `player.kind`, `seats[].kind` | `human` (the host), `ai` or `person` (remote players), `bot` |
+| `seats[].balance`, `.insurance` | Each other seat's stack and insurance bet, as anyone at the table can see them |
+| `sitting_out` | No bet this round (only after betting closes) |
+| `hands[].result` | `win`, `blackjack`, `push`, `lose` or `busted`, once the dealer has played |
+| `player.net`, `seats[].net` | The seat's net for the round, in the results |
+| `dealer.cards` | `["??"]` mid-deal, when only the face-down card is out |
+
+**Live views (casino 1.4, GAME_SPEC §3.9).** On a casino that has `remote.update`, every remote player gets a fresh view on each visible event: each card dealt, each move, the dealer's reveal and each draw, and the results. Live views use the same builder as the decisions, so the hole card stays `??` until the dealer plays. Their `phase` is `betting`, `play`, `dealer` or `results`.
+
+**A guest's screen.** `plugin.render_view(view, width, height)` draws one seat's table from its view, for friends who join with `python main.py --join`. It uses the host's own card art, chips and seat panels, with the guest's own seat in a heavy white border marked `you`, and a line on top with the round, table, shoe and whose turn it is. When the seats don't fit (four seats with splits at 80×17), it switches to a two-column layout with one line per hand. It imports only Rich (`bj_guest.py`, through `bj_tui.py`), never torch or numpy. `sample_views.jsonl` holds 30 views covering betting, play, splits, the dealer's turn and the results, for the casino's check. At the end of each round they had money in, every remote player is settled once with their net for the round (main bet, double, splits, insurance and side bets together), plus a note like `win 19 vs dealer 17; Mixed pair`. A round that never finishes (you leave mid-round, or Ctrl-C) is void for them.
 
 Running `python3 play_blackjack.py` directly is unchanged, and so is any casino table without remote seats.
+
+### Trophies (Terminal Casino 1.4)
+The game declares its own trophies (`PLUGIN_META["trophies"]`, GAME_SPEC §3.8; defined in `bj_trophies.py`). Each can be earned in one visit, by you or a remote player, at any stakes. When someone earns one, `★ Name` appears in Table Talk, once per visit.
+
+| Id | Name | How to earn it |
+| --- | --- | --- |
+| `natural` | Natural | Get a blackjack |
+| `five_card_charlie` | Five-Card Charlie | Win a hand with five or more cards |
+| `clean_sweep` | Clean Sweep | Split, then win every hand of the split |
+| `soft_double` | Soft Touch | Double down on a soft hand and win |
+| `photo_finish` | Photo Finish | Beat the dealer's 20 with 21 |
+| `hot_streak` | Hot Streak | Win 5 hands in a row (pushes don't break it) |
+| `side_bet_hit` | Long Shot | Win a Perfect Pairs or 21+3 side bet (tables with side bets) |
+| `bust_machine` | Bust Machine *(secret)* | Play 5 rounds in a row where the dealer busts |
+
+On a casino that lists `"trophies"` in `table["casino"]["features"]`, `run()` returns `{"balance": …, "trophies": [ids earned this visit]}`; on older casinos it returns the bare balance as before. Remote players' trophies go through `remote.award` when the round ends, if the casino has it.
 
 ## Game Settings
 Settings can be changed in-game: on the player name screen press `Tab` (or type `/settings`) to open the settings editor.
