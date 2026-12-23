@@ -3,7 +3,7 @@
 Play blackjack in terminal
 
 Author: Ian Jackson
-Version v5.4.1
+Version v5.5.0
 '''
 
 import math
@@ -27,6 +27,7 @@ from pathlib import Path
 from bj_sidebets import SIDE_BETS, paytable, side_bet_limits
 from bj_counter import BASE_EDGE, bet_units, load_counter, make_tracker, save_counter, train_counter, evaluate_counter
 from bj_strategy import basic_strategy
+from bj_trophies import TROPHY_NAMES, new_state as new_trophy_state, round_trophies
 from bj_tui import (HeadlessUI, RichUI, card_markup, card_text, edit_settings, esc, hand_label, hand_total,
                     key_value_table, money, signed_money, stats_table)
 
@@ -192,6 +193,7 @@ class Hand:
         self.spot = spot            # which betting spot (multi-hand) this hand was dealt to
         self.split = split          # came from a split: 21 isn't a natural, DAS rules apply
         self.doubled = False
+        self.soft_double = False    # doubled while soft (for the Soft Touch trophy)
         self.side_bets: dict = {}   # side bet key -> stake (see bj_sidebets.SIDE_BETS)
         self.side_results: dict = {}  # side bet key -> (outcome name, pays N:1, amount won) or None
 
@@ -265,6 +267,9 @@ class Player:
         self.side_stats = {"bets": 0, "wins": 0, "net": 0.0}   # Perfect Pairs / 21+3, all hands
         # what a bot was thinking this round, for the UI's "Bot Brains" panel
         self.brain = {"bet": None, "plays": []}
+        # game trophies earned this visit (Terminal Casino, GAME_SPEC §3.8) and the streaks behind them
+        self.trophies: List[str] = []
+        self.trophy_state = new_trophy_state()
 
     def log_action(self, action: str, dealer_visible_card: str, hand: Hand = None):
         hand = hand if hand is not None else self.hands[-1]
@@ -604,14 +609,19 @@ class RemoteBot(Player):
         super().__init__(str(remote_player.label), float(remote_player.balance))
         self.remote_player = remote_player
         self.remote_id = remote_player.id
+        self.kind = getattr(remote_player, "kind", "ai")   # "ai" or "person" (casino 1.4)
         self.ticket = None          # the open decision, for the "thinking… 12s" countdown
 
 
 class _TableTalk:
-    '''Wraps the UI so every Table Talk line also goes to the remote players (remote.event).'''
+    '''
+    Wraps the UI so every Table Talk line also goes to the remote players (remote.event), and each
+    one, like each change of turn, refreshes their live views (remote.update, GAME_SPEC §3.9).
+    '''
 
-    def __init__(self, ui, remote):
+    def __init__(self, ui, remote, on_change=None):
         self._ui, self._remote = ui, remote
+        self._on_change = on_change or (lambda: None)
 
     def __getattr__(self, name):
         return getattr(self._ui, name)
@@ -623,6 +633,15 @@ class _TableTalk:
             self._remote.event(Text.from_markup(message).plain)
         except Exception:   # a bad line must never stop the game
             pass
+        self._on_change()
+
+    def set_active(self, player=None, hand_index=None) -> None:
+        before = (self._ui.active_player, self._ui.active_hand)
+        if player is not None and player is before[0] and hand_index is None:
+            hand_index = before[1]          # asking a remote player keeps the hand they're on
+        self._ui.set_active(player, hand_index)
+        if (player, hand_index) != before:
+            self._on_change()
 
 
 class BlackjackGame:
@@ -636,7 +655,7 @@ class BlackjackGame:
         self.remotes: List[RemoteBot] = []
         self.raw_ui = self.ui                    # logs that shouldn't be echoed to remote players
         if remote is not None:
-            self.ui = _TableTalk(self.ui, remote)
+            self.ui = _TableTalk(self.ui, remote, self.push_views)
             self.raw_ui.on_idle = self._pump_chat   # show chat while the human is at a prompt
         # humans may play up to max_hands spots at once; bots always play one
         self.max_hands = max(1, min(MAX_HANDS, int(max_hands)))
@@ -750,9 +769,11 @@ class BlackjackGame:
                     continue
                 for hand in player.hands:
                     hand.add_card(self.shoe.draw_card())
+                    self.push_views()
                     if self.ui.pause(delay, skippable=True):
                         delay = 0                   # any key deals the rest at once
             self.dealer.hit(self.shoe.draw_card())
+            self.push_views()
             if self.ui.pause(delay, skippable=True):
                 delay = 0
 
@@ -856,6 +877,7 @@ class BlackjackGame:
                                 raise ValueError("Cannot double down after a hit.")
                             if player.hand_stake(hand_index) > player.balance:
                                 raise ValueError("Insufficient balance to double down.")
+                            hand.soft_double = hand_total(hand)[1]
                             player.double_down(self.shoe.draw_card(), hand, hand_index)
                             player.log_action("double", dealer_visible_card, hand)
                         except ValueError as e:
@@ -877,8 +899,10 @@ class BlackjackGame:
                         self.ui.log(f"{name} [gold1]splits[/] a pair of {esc(player.hands[hand_index].cards[0].rank)}s")
                         self.ui.pause(self.deal_delay / 2)
                         player.hands[hand_index].add_card(self.shoe.draw_card())
+                        self.push_views()
                         self.ui.pause(self.deal_delay)
                         player.hands[hand_index + 1].add_card(self.shoe.draw_card())
+                        self.push_views()
                         self.ui.pause(self.deal_delay)
                         hand = player.hands[hand_index]
                     else:
@@ -1275,6 +1299,48 @@ class BlackjackGame:
                 note += f"; {', '.join(sides)}"
             self.remote.settle(seat.remote_id, net, note)
 
+    #== Live views and trophies (Terminal Casino 1.4, GAME_SPEC §3.8–3.9) ==#
+
+    UPDATE_PHASES = {"betting": "betting", "playing": "play", "dealer": "dealer", "results": "results",
+                     "over": "results"}
+
+    def push_views(self) -> None:
+        '''Send every seated remote player a fresh view (one call per visible event, never per frame).'''
+        update = getattr(self.remote, "update", None) if self.remote is not None else None
+        if update is None:
+            return
+        phase = self.UPDATE_PHASES.get(self.phase, self.phase)
+        for seat in list(self.remotes):
+            try:
+                update(seat.remote_id, self.remote_view(seat, phase))
+            except Exception:   # a guest's screen must never stop the game
+                pass
+
+    def check_trophies(self, player: Player) -> None:
+        '''After a round: the trophies this seat earned. Each is announced once per visit with "★ Name";
+        a remote player's goes to the casino through remote.award.'''
+        if not player.current_bet:
+            return
+        dealer = self.dealer.hands[0]
+        hands = []
+        for i, hand in enumerate(player.hands):
+            hands.append({"cards": hand.num_cards(), "total": hand.calculate_value(), "natural": hand.is_natural(),
+                          "soft_double": hand.doubled and hand.soft_double, "split": hand.split,
+                          "spot": hand.spot, "result": player.results[i] if i < len(player.results) else None,
+                          "side_won": any(hand.side_results.values())})
+        earned = round_trophies(hands, dealer.calculate_value(), dealer.is_busted(), player.trophy_state)
+        new = [t for t in earned if t not in player.trophies]
+        if not new:
+            return
+        player.trophies += new
+        for trophy in new:
+            self.ui.log(f"{self._styled(player)} [bold gold1]★ {esc(TROPHY_NAMES[trophy])}[/]")
+        if isinstance(player, RemoteBot) and hasattr(self.remote, "award"):
+            try:
+                self.remote.award(player.remote_id, new)
+            except Exception:
+                pass
+
     def remote_view(self, seat: Player, phase: str, hand_index: Optional[int] = None) -> dict:
         '''
         What one seat can see right now (GAME_SPEC §3.6 fair play): its own hands, the dealer's up card
@@ -1285,6 +1351,8 @@ class BlackjackGame:
             total, soft = hand_total(hand)
             info = {"cards": [card_text(c) for c in hand.cards], "total": total, "soft": soft,
                     "bet": player.hand_stake(i), "doubled": hand.doubled, "split": hand.split}
+            if i < len(player.results):                 # only once the dealer has played
+                info["result"] = player.results[i]
             if hand.side_bets:
                 info["side_bets"] = {k: {"bet": amt, "result": (hand.side_results[k] or (None,))[0],
                                          "won": (hand.side_results[k] or (0, 0, 0))[2]}
@@ -1295,6 +1363,15 @@ class BlackjackGame:
         def hands_of(player):
             return [hand_info(player, i, h) for i, h in enumerate(player.hands) if h.cards or player.hand_bets]
 
+        def kind_of(p):
+            if isinstance(p, RemoteBot):
+                return "person" if p.kind == "person" else "ai"
+            return "bot" if isinstance(p, (Bot, TrainableBot)) else "human"
+
+        def round_net(p):
+            return {"net": round(float(p.balance - p.round_start_balance), 2)} \
+                if self.phase in ("results", "over") and p.current_bet else {}
+
         dealer_cards = self.dealer.hands[0].cards
         revealed = self.phase in ("dealer", "results", "over")
         dealer = {"up": card_text(dealer_cards[1]) if len(dealer_cards) >= 2 else None}
@@ -1303,13 +1380,27 @@ class BlackjackGame:
             dealer["total"] = self.dealer.hands[0].calculate_value()
         elif len(dealer_cards) >= 2:
             dealer["cards"] = ["??", card_text(dealer_cards[1])]
+        elif dealer_cards:
+            dealer["cards"] = ["??"]                    # mid-deal: only the face-down card so far
 
         others = []
         for p in self.seats:
             if p is seat:
                 continue
-            kind = "ai" if isinstance(p, RemoteBot) else "bot" if isinstance(p, (Bot, TrainableBot)) else "human"
-            others.append({"name": p.name, "kind": kind, "bet": sum(p.hand_bets), "hands": hands_of(p)})
+            others.append({"name": p.name, "kind": kind_of(p), "bet": sum(p.hand_bets), "hands": hands_of(p),
+                           "balance": round(float(p.balance), 2), "insurance": p.insurance_bet,
+                           "sitting_out": not p.current_bet and self.phase != "betting", **round_net(p)})
+
+        # whose turn it is, as the table shows it: a seat (and hand), the dealer, or nobody
+        active, active_hand = self.raw_ui.active_player, self.raw_ui.active_hand
+        if active is self.dealer:
+            turn = {"seat": "Dealer"}
+        elif active in self.seats:
+            turn = {"seat": active.name, "you": active is seat}
+            if active_hand is not None and active.hands and active.hands[0].cards:
+                turn["hand"] = active_hand
+        else:
+            turn = None
 
         rules = {
             "blackjack_pays": "3:2", "dealer": "stands on all 17s, peeks for blackjack with an Ace or ten up",
@@ -1327,9 +1418,12 @@ class BlackjackGame:
                       "decks": self.num_decks, "rules": rules},
             "shoe": {"size": self.num_decks * 52, "cards_left": len(self.shoe)},
             "player": {"name": seat.name, "balance": round(float(seat.balance), 2), "bet": sum(seat.hand_bets),
-                    "insurance": seat.insurance_bet, "hands": hands_of(seat)},
+                    "insurance": seat.insurance_bet, "hands": hands_of(seat), "kind": kind_of(seat),
+                    "sitting_out": not seat.current_bet and self.phase != "betting", **round_net(seat)},
             "dealer": dealer,
             "seats": others,
+            "seat_index": self.seats.index(seat) if seat in self.seats else 0,
+            "turn": turn,
         }
         if hand_index is not None:
             view["player"]["hand"] = hand_index
@@ -1389,7 +1483,10 @@ class BlackjackGame:
                                             player.balance - player.round_start_balance, DEFAULT_BET)
         self.phase = "results"
         self.ui.set_active(None)
+        self.push_views()
         self.settle_remotes()
+        for player in self.players + self.remotes:
+            self.check_trophies(player)
 
         # counters see every card that was shown this round
         shown = [c.rank for c in self.dealer.hands[0].cards]
@@ -1986,7 +2083,10 @@ def game_version() -> str:
         tree = ast.parse((HERE / "plugin.py").read_text())
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "PLUGIN_META" for t in node.targets):
-                return str(ast.literal_eval(node.value)["version"])
+                # just the version: other fields needn't be literals (e.g. "trophies": TROPHIES)
+                for key, value in zip(node.value.keys, node.value.values):
+                    if isinstance(key, ast.Constant) and key.value == "version":
+                        return str(ast.literal_eval(value))
     except (OSError, SyntaxError, ValueError, KeyError):
         pass
     return "?"
@@ -2171,15 +2271,32 @@ def table_options(settings: dict) -> dict:
     }
 
 
-def play_as_plugin(player_name: str, balance: float, table: Optional[dict] = None, remote=None) -> float:
+def casino_features(table: Optional[dict]) -> list:
+    '''What the casino understands (GAME_SPEC §3.2, casino 1.4+): [] from an older casino or standalone.'''
+    casino = (table or {}).get("casino") or {}
+    return list(casino.get("features") or []) if isinstance(casino, dict) else []
+
+
+def play_as_plugin(player_name: str, balance: float, table: Optional[dict] = None, remote=None):
     '''
     Run one visit to the table for Terminal Casino and return the player's balance when they leave.
     One human seat plus any remote players the casino seats (`remote`, GAME_SPEC §3.6), no bots.
     Remote players settle through remote.settle at the end of each round. Rules come from this folder's game_settings.json, overridden for this visit
     by the casino table's rules; the table's min/max bet are enforced. Never exits the process, and
     always gives the terminal back.
+
+    Returns the balance as a float, or {"balance", "trophies"} when the casino lists "trophies" in
+    table["casino"]["features"] (GAME_SPEC §3.8): the ids the player earned this visit.
     '''
     global PLUGIN_MODE, TRAIN_MODE, GOD_MODE, SHOW_GRAPH
+    trophies = "trophies" in casino_features(table)
+
+    def result(game, amount):
+        amount = max(0.0, float(amount))
+        if not trophies:
+            return amount
+        return {"balance": amount, "trophies": list(game.players[0].trophies) if game is not None else []}
+
     with open(SETTINGS_FILE, 'r') as file:
         settings = json.load(file)
     settings = apply_table_rules(settings, (table or {}).get("rules") or {})
@@ -2210,13 +2327,13 @@ def play_as_plugin(player_name: str, balance: float, table: Optional[dict] = Non
             game.min_bet = float(table["min_bet"]) if table.get("min_bet") is not None else None
             game.max_bet = float(table["max_bet"]) if table.get("max_bet") is not None else None
         game.play_game()
-        return max(0.0, float(game.players[0].balance))
+        return result(game, game.players[0].balance)
     except (KeyboardInterrupt, EOFError):
         # Ctrl-C means "leave now": keep winnings so far instead of letting the casino roll back
         if game is None:
-            return float(balance)
+            return result(None, balance)
         game.flush_log()
-        return game.cash_out_balance(game.players[0])
+        return result(game, game.cash_out_balance(game.players[0]))
     finally:
         ui.stop()
         PLUGIN_MODE = False

@@ -8,15 +8,21 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from bj_trophies import TROPHIES   # pure data, no heavy imports
 
 PLUGIN_META = {
     "name": "Blackjack",
     "description": "Beat the dealer to 21. Blackjack pays 3:2.",
     "min_bet": 1.0,
-    "version": "5.4.1",
+    "version": "5.5.0",
     "author": "Ian Jackson",
     # Remote players (GAME_SPEC §3.6): Claude Code sessions take seats through the casino's MCP server
     "multiplayer": {"mode": "seats", "max_remote": 3},
+    # Game trophies (GAME_SPEC §3.8): ids are permanent, see bj_trophies.py
+    "trophies": TROPHIES,
     # Table rules the casino can set per table (GAME_SPEC §3.5). Defaults match game_settings.json.
     "rules": {
         "num_decks": {"type": "int", "label": "Decks", "default": 7, "min": 1, "max": 8,
@@ -45,10 +51,19 @@ PLUGIN_META = {
 }
 
 
-def run(player_name: str, balance: float, table: dict = None, remote=None) -> float:
+def render_view(view: dict, width: int, height: int):
+    '''A guest's screen (GAME_SPEC §3.9): one seat's table drawn from its view alone, with the same
+    cards and felt as the host's. Pure; imports Rich only, never torch or numpy.'''
+    from bj_guest import render_view as draw   # lazy: Rich is only needed on the guest's screen
+
+    return draw(view, width, height)
+
+
+def run(player_name: str, balance: float, table: dict = None, remote=None):
     '''Play until the player leaves the table; return their balance. `table` is the casino table
     (name, min_bet, max_bet, rules); without it the game's own settings are used. `remote` seats
-    remote players (GAME_SPEC §3.6); None plays exactly as a single-seat table.'''
+    remote players (GAME_SPEC §3.6); None plays exactly as a single-seat table. Returns the balance,
+    or {"balance", "trophies"} on a casino that lists "trophies" in table["casino"]["features"].'''
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
     from play_blackjack import play_as_plugin   # lazy: pulls in torch/numpy only when playing

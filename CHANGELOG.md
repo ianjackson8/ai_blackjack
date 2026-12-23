@@ -2,6 +2,12 @@
 
 One entry per release. The newest entry matches `PLUGIN_META["version"]` in `plugin.py` and the release's git tag (`v` + version, e.g. `v5.1.0`).
 
+- v5.5
+  - trophies (Terminal Casino 1.4, GAME_SPEC §3.8): eight of the game's own, declared in `PLUGIN_META["trophies"]`: Natural, Five-Card Charlie, Clean Sweep, Soft Touch (double on a soft hand and win), Photo Finish (21 beats the dealer's 20), Hot Streak (5 wins in a row), Long Shot (win a side bet) and a secret one. `★ Name` appears in Table Talk when anyone earns one. On a casino that supports them `run()` returns `{"balance", "trophies"}`, and remote players get theirs through `remote.award`. Older casinos get the bare balance as before
+  - live views for people at the table (§3.9): with `remote.update`, every remote player gets a fresh view on each card dealt, each move, the dealer's reveal and draws, and the results. The hole card stays hidden until the dealer plays
+  - `render_view(view, width, height)` in `plugin.py` draws a guest's screen from their view with the host's own cards, chips and seats, their own seat marked `you`. It fits 80×17 and 140×33, switching to a two-column layout when the seats don't fit, and imports only Rich, never torch or numpy. `sample_views.jsonl` has 30 views for the casino's check
+  - views gain `turn`, `seat_index`, `kind` (`ai` / `person`), each other seat's `balance`, `insurance` and `sitting_out`, each hand's `result`, and the round's `net`. No existing key changed
+  - a person at the table (not an AI) is labelled `guest` on the felt instead of `AI`
 - v5.4.1
   - fixed: betting your exact balance could be refused with "Bet amount exceeds available balance". Float math drifted (96.49 − 80 = 16.489999…), so after losing $80 from $96.49 an all-in bet of $16.49 was refused, as was $6.49 on a second hand at $10. Balances and every money check now work in whole cents
   - the suggested bet keeps every cent (a big balance used to be suggested as 12345.7)

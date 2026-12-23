@@ -1605,11 +1605,16 @@ class RichUI(BaseUI):
             else:
                 title.append(signed_money(delta), "bold green" if delta > 0 else "bold red")
         busy = thinking(player)
+        you = getattr(player, "is_you", False)     # a guest's own seat (render_view)
         # a remote player's countdown sits in the border, so it doesn't make the seat taller
         subtitle = (Text(strategy, "grey62") if strategy else Text(busy, "bold magenta") if busy
-                    else Text("AI", "magenta") if remote else None)
+                    else Text("you", "bold white") if you
+                    else Text("AI" if getattr(player, "kind", "ai") == "ai" else "guest", "magenta") if remote
+                    else None)
         if remote:
             title.stylize("magenta", 0, len(player.name))
+        if you:
+            title = Text.assemble(("▸ ", "bold white"), title)
         info = Text()
         info.append(money(player.balance), "bold green")
         if len(player.hand_bets) > 1:
@@ -1633,10 +1638,11 @@ class RichUI(BaseUI):
             parts.append(self._hand_grid(player, inner_w,
                                          lambda i, w: self._hand_block(player, i, w, compact, stacks, is_active)))
 
-        border = "bold gold1" if is_active else ("grey35" if sitting_out else
+        border = "bold gold1" if is_active else ("grey35" if sitting_out else "bold white" if you else
                                                  ("magenta" if remote else "cyan" if strategy else "green3"))
         return Panel(Group(*parts), title=title, title_align="left", subtitle=subtitle, subtitle_align="right",
-                     border_style=border, box=box.ROUNDED, style="on #0b3d2e", padding=(0, 1))
+                     border_style=border, box=box.HEAVY if you else box.ROUNDED, style="on #0b3d2e",
+                     padding=(0, 1))
 
 
 #== Settings editor ==#
