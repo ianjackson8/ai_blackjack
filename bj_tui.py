@@ -1609,8 +1609,9 @@ class RichUI(BaseUI):
         busy = thinking(player)
         you = player is self.you and self.you is not None     # this screen's own seat (shared tables)
         # a remote player's countdown sits in the border, so it doesn't make the seat taller
-        subtitle = (Text(strategy, "grey62") if strategy else Text(busy, "bold magenta") if busy
-                    else Text("you", "bold white") if you
+        # your own seat stays marked "you" (your clock is on your prompt); others show "thinking… 12s"
+        subtitle = (Text(strategy, "grey62") if strategy else Text("you", "bold white") if you
+                    else Text(busy, "bold magenta") if busy
                     else Text("AI" if getattr(player, "kind", "ai") == "ai" else "guest", "magenta") if remote
                     else None)
         if remote:
