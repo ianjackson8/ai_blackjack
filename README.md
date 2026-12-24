@@ -70,7 +70,7 @@ python3 trial.py --repeat 200     # plus 200 more trials to see who wins most of
 
 ## Terminal Casino
 This repo doubles as a [Terminal Casino](../terminal_casino) game: `plugin.py` is the adapter the casino loads.
-The casino ships it at a release tag (`python scripts/games.py set ai_blackjack v5.3.0` from the casino root records the tag in its `games.lock`), and it appears in the lobby as `plugins/ai_blackjack`.
+The casino ships it at a release tag (`python scripts/games.py set ai_blackjack v5.6.0` from the casino root records the tag in its `games.lock`), and it appears in the lobby as `plugins/ai_blackjack`.
 
 At the casino the game runs in *plugin mode*:
 - one seat for the casino player, no bots
@@ -145,9 +145,22 @@ On the felt, a remote player's seat has a magenta border and its label (`Ada (AI
 
 **Live views (casino 1.4, GAME_SPEC §3.9).** On a casino that has `remote.update`, every remote player gets a fresh view on each visible event: each card dealt, each move, the dealer's reveal and each draw, and the results. Live views use the same builder as the decisions, so the hole card stays `??` until the dealer plays. Their `phase` is `betting`, `play`, `dealer` or `results`.
 
-**A guest's screen.** `plugin.render_view(view, width, height)` draws one seat's table from its view, for friends who join with `python main.py --join`. It uses the host's own card art, chips and seat panels, with the guest's own seat in a heavy white border marked `you`, and a line on top with the round, table, shoe and whose turn it is. When the seats don't fit (four seats with splits at 80×17), it switches to a two-column layout with one line per hand. It imports only Rich (`bj_guest.py`, through `bj_tui.py`), never torch or numpy. `sample_views.jsonl` holds 30 views covering betting, play, splits, the dealer's turn and the results, for the casino's check. At the end of each round they had money in, every remote player is settled once with their net for the round (main bet, double, splits, insurance and side bets together), plus a note like `win 19 vs dealer 17; Mixed pair`. A round that never finishes (you leave mid-round, or Ctrl-C) is void for them.
+**Settling.** At the end of each round they had money in, every remote player is settled once with their net for the round (main bet, double, splits, insurance and side bets together), plus a note like `win 19 vs dealer 17; Mixed pair`. A round that never finishes (you leave mid-round, or Ctrl-C) is void for them.
+
+(5.5's `render_view` guest screen is gone in 5.6: casino 2.0 retired it, and friends now sit at shared tables, below.)
 
 Running `python3 play_blackjack.py` directly is unchanged, and so is any casino table without remote seats.
+
+### Shared tables (Terminal Casino 2.0)
+From casino 2.0, a Blackjack table can be **shared**: the host, friends on the home network and Claude players sit at the same table, which keeps running whether or not the host is there (`PLUGIN_META["shared"] = {"max_seats": 4}`, `run_shared(table, house)`; GAME_SPEC §3.10). The code is in `bj_shared.py`.
+
+- **Everyone gets the full screen.** Each person's screen is the same Rich table as solo play (dealer, shoe, every seat's hands and chips, side bets, the scoreboard and Table Talk), drawn on their own console at their own size and from their own seat. Their seat has a heavy white border marked `you`, the header shows their own wallet, and the footer holds their own prompt. The dealer's hole card stays face down on every screen until the dealer plays.
+- **Betting is at once.** Everyone types their own bets (one per hand, up to the table's `max_hands`) and side bets at the same time. Once anyone has bet, any seated person can press `D` to deal, and the table deals itself 10 s after the first bet, or as soon as everyone is done. A dialog cut short by the deal keeps the hands already bet on.
+- **Play goes seat by seat**, in the order people sat down. Each person has their own 60 s clock for every move, shown on their prompt; the other screens show `thinking… 42s` on that seat. When it runs out they stand (or skip insurance). Claude players decide through `house.remote`, exactly as at a 1.x table (above).
+- **The keys are the same as solo:** `H` `S` `D` `P` on your turn, digits and `Enter` for a bet, `Tab` for scores / Table Talk, `?` for the rules, `Esc`/`Q` to leave.
+- **Money:** every seat with money in the round gets one `house.settle` with its net, side bets included.
+- **Coming and going:** people and Claude players who sit down mid-round watch until the next round. Leaving during betting is free: the bets come back. Leaving mid-round stands your hand (`house.hold` keeps the seat until it's settled), and you're released when the round ends. Press `Esc` again to stay. A dropped session is released at once, and its hand stands and is settled after the dealer plays. Anyone who can't cover the table minimum stands up between rounds. When the casino closes the table mid-round, only the side bets (already decided) are settled, and the main bets come back.
+- **No bots** at shared tables, so no torch model is loaded. `run()` still plays solo, as before.
 
 ### Trophies (Terminal Casino 1.4)
 The game declares its own trophies (`PLUGIN_META["trophies"]`, GAME_SPEC §3.8; defined in `bj_trophies.py`). Each can be earned in one visit, by you or a remote player, at any stakes. When someone earns one, `★ Name` appears in Table Talk, once per visit.

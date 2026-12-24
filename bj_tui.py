@@ -1002,7 +1002,7 @@ def side_log_hint(width: int) -> bool:
     return width >= 100   # the side column (and so the scoreboard) only exists on wide screens
 
 
-def header_info(game, room: int) -> Text:
+def header_info(game, room: int, you=None) -> Text:
     '''
     The right side of the header, fitted to `room` columns. When it doesn't fit, the deck count goes
     first, then the shoe count, then the player's name (the casino shows it too); after that the
@@ -1010,12 +1010,12 @@ def header_info(game, room: int) -> Text:
     '''
     fields = []   # [priority: lower is dropped first, text, style]
     table = None
-    if getattr(game, "plugin_mode", False) and game.players:
+    you = you if you is not None else (game.players[0] if game.players else None)
+    if getattr(game, "plugin_mode", False) and you is not None:
         # at the casino the header carries the table and the player's wallet, like the other games
         if getattr(game, "table_name", None):
             table = [9, game.table_name, "gold1"]
             fields.append(table)
-        you = game.players[0]
         fields.append([2, you.name, "bold"])
         fields.append([9, money(you.balance), "bold green"])
     fields.append([9, f"Round {game.game_num}", "bold"])
@@ -1046,9 +1046,10 @@ def header_info(game, room: int) -> Text:
 class RichUI(BaseUI):
     interactive = True
 
-    def __init__(self):
+    def __init__(self, console: Optional[Console] = None):
         super().__init__()
-        self.console = Console(highlight=False)
+        self.console = console or Console(highlight=False)
+        self.you = None                          # whose screen this is (a shared table's seat); None = solo
         self._live: Optional[Live] = None
         self._keys = _KeyReader()
         self._log: deque = deque(maxlen=300)
@@ -1369,7 +1370,7 @@ class RichUI(BaseUI):
         grid.add_column(justify="left", no_wrap=True)
         grid.add_column(justify="right", no_wrap=True)
         room = self.console.size.width - 4 - title.cell_len - 2  # heavy border + padding, then the gap
-        grid.add_row(title, header_info(self.game, room) if self.game is not None else Text(""))
+        grid.add_row(title, header_info(self.game, room, self.you) if self.game is not None else Text(""))
         return Panel(grid, box=box.HEAVY, border_style="gold1")
 
     def _footer(self):
@@ -1470,7 +1471,8 @@ class RichUI(BaseUI):
         hand = dealer.hands[0]
         active = self.active_player is dealer
         if not hand.cards:
-            body = Text("Waiting for bets…", "grey62 italic")
+            body = Text.from_markup(getattr(self.game, "waiting_text", None) or "Waiting for bets…",
+                                    style="grey62 italic")
             status = Text("")
         else:
             hide = not reveal and len(hand.cards) >= 2
@@ -1605,7 +1607,7 @@ class RichUI(BaseUI):
             else:
                 title.append(signed_money(delta), "bold green" if delta > 0 else "bold red")
         busy = thinking(player)
-        you = getattr(player, "is_you", False)     # a guest's own seat (render_view)
+        you = player is self.you and self.you is not None     # this screen's own seat (shared tables)
         # a remote player's countdown sits in the border, so it doesn't make the seat taller
         subtitle = (Text(strategy, "grey62") if strategy else Text(busy, "bold magenta") if busy
                     else Text("you", "bold white") if you

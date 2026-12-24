@@ -2,6 +2,16 @@
 
 One entry per release. The newest entry matches `PLUGIN_META["version"]` in `plugin.py` and the release's git tag (`v` + version, e.g. `v5.1.0`).
 
+- v5.6
+  - shared tables (Terminal Casino 2.0, GAME_SPEC §3.10): `PLUGIN_META["shared"] = {"max_seats": 4}` and `run_shared(table, house)` in `plugin.py`, built in `bj_shared.py`. People and Claude players sit at one table that the casino's House runs, with or without the host
+    - every person gets the same full screen as solo play, drawn on their own console from their own seat: their seat marked `you`, their wallet in the header, their own prompt, side panel and rules overlay. The hole card stays face down on every screen until the dealer plays
+    - everyone bets at once, side bets included. Any seated person can press `D` to deal once someone has bet, and the table deals itself 10 s after the first bet, or as soon as everyone is done
+    - play goes seat by seat. Each person has their own 60 s clock per move (then stand, or no insurance), shown on their prompt and as `thinking… 42s` on everyone else's. Claude players play through `house.remote` as before
+    - every seat with money in a round is settled once through `house.settle`, side bets included. Trophies go through `house.award`
+    - joins wait for the next round. Leaving during betting returns the bets. Leaving mid-round stands the hand, holds the seat (`house.hold`), then settles and releases. A dropped session is released at once and settled after the dealer plays. The casino closing the table mid-round settles only the side bets. Seats that can't cover the minimum stand up between rounds
+    - no terminal, signal or module-level table state, so several tables can run in one process
+  - betting is a step generator (`_human_bet_steps`, `_remote_bet_steps`), so solo play (one seat after another) and shared tables (all at once) use the same prompts and checks. Solo play is unchanged
+  - removed `render_view`, `bj_guest.py` and `sample_views.jsonl`: casino 2.0 retired §3.9 guest screens
 - v5.5
   - trophies (Terminal Casino 1.4, GAME_SPEC §3.8): eight of the game's own, declared in `PLUGIN_META["trophies"]`: Natural, Five-Card Charlie, Clean Sweep, Soft Touch (double on a soft hand and win), Photo Finish (21 beats the dealer's 20), Hot Streak (5 wins in a row), Long Shot (win a side bet) and a secret one. `★ Name` appears in Table Talk when anyone earns one. On a casino that supports them `run()` returns `{"balance", "trophies"}`, and remote players get theirs through `remote.award`. Older casinos get the bare balance as before
   - live views for people at the table (§3.9): with `remote.update`, every remote player gets a fresh view on each card dealt, each move, the dealer's reveal and draws, and the results. The hole card stays hidden until the dealer plays
