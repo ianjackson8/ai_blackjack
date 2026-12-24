@@ -3,7 +3,7 @@
 Play blackjack in terminal
 
 Author: Ian Jackson
-Version v5.5.0
+Version v5.6.0
 '''
 
 import math
@@ -676,6 +676,9 @@ class BlackjackGame:
         self.min_bet: Optional[float] = None
         self.max_bet: Optional[float] = None
         self.leave_reason: Optional[str] = None
+        # read once here, so a game never depends on module globals another table might change
+        self.default_bet = DEFAULT_BET
+        self.log_enabled = LOG_GAME
 
         saved_player_balances = {}
         saved_bot_balances = {}
@@ -855,7 +858,7 @@ class BlackjackGame:
                         [{"action": value, "label": label} for _, value, label in options],
                         {"action": "stand"})["action"]
                 else:
-                    action = self.ui.choose(prompt, options)
+                    action = self.human_choose(player, prompt, options)
 
                 if action == "hit":
                     card = self.shoe.draw_card()
@@ -948,9 +951,9 @@ class BlackjackGame:
             max_insurance = sum(player.hand_bets) / 2
             self.ui.set_active(player)
             while True:
-                raw = self.ui.ask(
-                    f"[bold]{esc(player.name)}[/] — dealer shows an Ace. Insurance? (up to {money(max_insurance)}, 0 to skip)",
-                    default="0")
+                raw = self.human_ask(
+                    player, f"[bold]{esc(player.name)}[/] — dealer shows an Ace. Insurance? (up to {money(max_insurance)}, 0 to skip)",
+                    "0")
                 try:
                     amount = float(raw)
                 except ValueError:
@@ -1021,76 +1024,129 @@ class BlackjackGame:
                 player.results.append("lose")
                 player.stats["lose"] += 1
 
+    def collect_bets(self) -> None:
+        '''Everyone's bets for the round, one seat after another (a shared table takes them all at once).'''
+        for player in self.seats:
+            self.collect_bet(player)
+
     def collect_bet(self, player: Player) -> None:
         if isinstance(player, RemoteBot):
-            self._remote_bet(player)
+            self._run_steps(self._remote_bet_steps(player))
             return
         if isinstance(player, TrainableBot):
-            bet = player.choose_bet(self.shoe, DEFAULT_BET)
+            bet = player.choose_bet(self.shoe, self.default_bet)
             if float(bet) > 0:
                 player.place_bet(bet)
-                if bet != DEFAULT_BET:
+                if bet != self.default_bet:
                     self.ui.log(f"[cyan]{esc(player.name)}[/] bets {money(bet)}  "
                                 f"[grey50]true count {self.shoe.true_count():+.1f}[/]")
             return
         if isinstance(player, CounterBot):
-            bet = player.choose_bet(self.shoe, DEFAULT_BET)
+            bet = player.choose_bet(self.shoe, self.default_bet)
             if float(bet) > 0:
                 player.place_bet(bet)
-                if bet != DEFAULT_BET:
+                if bet != self.default_bet:
                     self.ui.log(f"[cyan]{esc(player.name)}[/] bets {money(bet)}  "
                                 f"[grey50]{player.bet_note()}[/]")
             return
         if isinstance(player, Bot):
-            bet = min(DEFAULT_BET, player.balance)
+            bet = min(self.default_bet, player.balance)
             if float(bet) > 0:
                 player.place_bet(bet)
             return
 
         self.ui.set_active(player)
+        self._run_steps(self._human_bet_steps(player))
+
+    # A betting dialog is a generator of steps, so the same prompts and checks run at this terminal
+    # (one seat after another, _run_steps) and at a shared table (every seat at once, bj_shared):
+    #   ("ask", prompt, suggested)                -> sends back the text typed
+    #   ("command", name)                         -> a /command typed instead of an amount
+    #   ("error", message)                        -> tell the player; sends back nothing
+    #   ("remote", seat, view, options, default)  -> a remote player's decision; sends back the answer
+
+    def _run_steps(self, steps) -> None:
+        '''Play a betting dialog at this terminal, step by step.'''
+        reply = None
+        while True:
+            try:
+                step = steps.send(reply)
+            except StopIteration:
+                return
+            reply = None
+            kind = step[0]
+            if kind == "ask":
+                _, prompt, suggested = step
+                if self.plugin_mode:
+                    reply = self.ui.ask(f"{prompt}  [grey62]Esc leave table · ? help[/]",
+                                        default=amount_text(suggested), hotkeys={"esc": "/leave", "?": "/help"})
+                else:
+                    reply = self.ui.ask(prompt, default=amount_text(suggested))
+            elif kind == "command":
+                self.parse_command(step[1])
+            elif kind == "error":
+                self.ui.error(step[1])
+            elif kind == "remote":
+                _, seat, view, options, default = step
+                reply = self._remote_decide(seat, view, options, default)
+
+    def _human_bet_steps(self, player: Player):
+        '''One bet per hand (up to max_hands), then the side bets. If the dialog is cut short (a shared
+        table deals), the hands already bet on still play.'''
         who = f"[bold]{esc(player.name)}[/]"
         bets: List[float] = []
-        while len(bets) < self.max_hands:
-            n = len(bets)
-            left = cents(player.balance - sum(bets))
-            if n and (left <= 0 or (self.min_bet is not None and left < self.min_bet)):
-                break                                   # can't cover another hand
-            if n == 0:
-                suggested = player.last_bet if 0 < player.last_bet <= left else min(DEFAULT_BET, left)
-                suggested = self._within_limits(suggested, left)
-                if self.max_hands > 1:
-                    prompt = f"{who} ([green]{money(left)}[/]) — bet on hand 1 of {self.max_hands}, 0 to sit out"
-                elif self.plugin_mode:
-                    prompt = f"{who} ([green]{money(player.balance)}[/]) — place your bet, 0 to sit out"
-                else:
-                    prompt = f"{who} ([green]{money(player.balance)}[/]) — bet amount, 0 to sit out, /help for commands"
-            else:
-                prev = player.last_bets[n] if n < len(player.last_bets) else 0
-                suggested = self._within_limits(prev, left) if prev else 0
-                prompt = f"{who} ([green]{money(left)}[/]) — bet on hand {n + 1}, 0 to stop at {n}"
-            bet = self._ask_amount(prompt, suggested)
-            if bet == 0:
+        try:
+            while len(bets) < self.max_hands:
+                n = len(bets)
+                left = cents(player.balance - sum(bets))
+                if n and (left <= 0 or (self.min_bet is not None and left < self.min_bet)):
+                    break                                   # can't cover another hand
                 if n == 0:
-                    self.ui.log(f"[grey62]{esc(player.name)} sits out this round[/]")
-                    return
-                break
-            if self.min_bet is not None and bet < self.min_bet:
-                self.ui.error(f"Table minimum is {money(self.min_bet)}.")
-                continue
-            if self.max_bet is not None and bet > self.max_bet:
-                self.ui.error(f"Table maximum is {money(self.max_bet)}.")
-                continue
-            if bet > left:
-                self.ui.error("Bet amount exceeds available balance.")
-                continue
-            bets.append(bet)
+                    suggested = player.last_bet if 0 < player.last_bet <= left else min(self.default_bet, left)
+                    suggested = self._within_limits(suggested, left)
+                    if self.max_hands > 1:
+                        prompt = f"{who} ([green]{money(left)}[/]) — bet on hand 1 of {self.max_hands}, 0 to sit out"
+                    elif self.plugin_mode:
+                        prompt = f"{who} ([green]{money(player.balance)}[/]) — place your bet, 0 to sit out"
+                    else:
+                        prompt = f"{who} ([green]{money(player.balance)}[/]) — bet amount, 0 to sit out, /help for commands"
+                else:
+                    prev = player.last_bets[n] if n < len(player.last_bets) else 0
+                    suggested = self._within_limits(prev, left) if prev else 0
+                    prompt = f"{who} ([green]{money(left)}[/]) — bet on hand {n + 1}, 0 to stop at {n}"
+                bet = yield from self._amount_steps(prompt, suggested)
+                if bet == 0:
+                    if n == 0:
+                        self.ui.log(f"[grey62]{esc(player.name)} sits out this round[/]")
+                        return
+                    break
+                if self.min_bet is not None and bet < self.min_bet:
+                    yield ("error", f"Table minimum is {money(self.min_bet)}.")
+                    continue
+                if self.max_bet is not None and bet > self.max_bet:
+                    yield ("error", f"Table maximum is {money(self.max_bet)}.")
+                    continue
+                if bet > left:
+                    yield ("error", "Bet amount exceeds available balance.")
+                    continue
+                bets.append(bet)
+        except GeneratorExit:
+            if bets and not getattr(player, "leaving", False):
+                self._place_human_bets(player, bets)
+            raise
+        self._place_human_bets(player, bets)
+        yield from self._side_bet_steps(player)
+
+    def _place_human_bets(self, player: Player, bets: List[float]) -> None:
         player.place_bets(bets)
         player.last_bet, player.last_bets = bets[0], list(bets)
         each = " + ".join(money(b) for b in bets)
         self.ui.log(f"[green3]{esc(player.name)}[/] bets {each}" + (f" on {len(bets)} hands" if len(bets) > 1 else ""))
-        self.collect_side_bets(player)
 
     def collect_side_bets(self, player: Player) -> None:
+        self._run_steps(self._side_bet_steps(player))
+
+    def _side_bet_steps(self, player: Player):
         '''Ask for each side bet on offer; the amount goes on every hand the player is playing.'''
         n = len(player.hands)
         for key, (lo, hi) in self.side_bets.items():
@@ -1104,11 +1160,11 @@ class BlackjackGame:
             prompt = (f"[bold]{esc(player.name)}[/] — [gold1]{info['label']}[/] {money(lo)}–{money(hi)}{each}, "
                       f"0 for none")
             while True:
-                amount = self._ask_amount(prompt, suggested)
+                amount = yield from self._amount_steps(prompt, suggested)
                 if amount and not lo <= amount <= hi:
-                    self.ui.error(f"{info['label']} bets are {money(lo)}–{money(hi)}{each}.")
+                    yield ("error", f"{info['label']} bets are {money(lo)}–{money(hi)}{each}.")
                 elif cents(amount * n) > player.balance:
-                    self.ui.error("Side bet exceeds available balance.")
+                    yield ("error", "Side bet exceeds available balance.")
                 else:
                     break
             player.last_side[key] = amount
@@ -1122,24 +1178,36 @@ class BlackjackGame:
 
     def _ask_amount(self, prompt: str, suggested) -> float:
         '''A dollar amount (0 allowed) from the player, handling /commands (and Esc / ? at the casino).'''
+        box = {}
+
+        def steps():
+            box["amount"] = yield from self._amount_steps(prompt, suggested)
+
+        self._run_steps(steps())
+        return box["amount"]
+
+    def _amount_steps(self, prompt: str, suggested):
         while True:
-            if self.plugin_mode:
-                raw = self.ui.ask(f"{prompt}  [grey62]Esc leave table · ? help[/]", default=amount_text(suggested),
-                                  hotkeys={"esc": "/leave", "?": "/help"})
-            else:
-                raw = self.ui.ask(prompt, default=amount_text(suggested))
+            raw = yield ("ask", prompt, suggested)
             if raw.startswith('/'):
-                self.parse_command(raw[1:])
+                yield ("command", raw[1:])
                 continue
             try:
                 amount = float(raw)
             except ValueError:
-                self.ui.error("Bet must be a number.")
+                yield ("error", "Bet must be a number.")
                 continue
             if not math.isfinite(amount) or amount < 0:
-                self.ui.error("Bet must be zero or more.")
+                yield ("error", "Bet must be zero or more.")
                 continue
             return cents(amount)
+
+    def human_choose(self, player: Player, prompt: str, options: list) -> str:
+        '''A human's move (hit, stand…). A shared table asks that person's own screen, on a clock.'''
+        return self.ui.choose(prompt, options)
+
+    def human_ask(self, player: Player, prompt: str, default: str) -> str:
+        return self.ui.ask(prompt, default=default)
 
     #== Remote players (Terminal Casino, GAME_SPEC §3.6) ==#
 
@@ -1252,15 +1320,18 @@ class BlackjackGame:
             raise LeaveTable()
 
     def _remote_bet(self, seat: "RemoteBot") -> None:
+        self._run_steps(self._remote_bet_steps(seat))
+
+    def _remote_bet_steps(self, seat: "RemoteBot"):
         lo = self.min_bet if self.min_bet is not None else 1.0
         hi = min(self.max_bet if self.max_bet is not None else seat.balance, seat.balance)
         if seat.balance < lo or hi <= 0:
             self.ui.log(f"{self._styled(seat)} [grey62]can't cover the {money(lo)} minimum — sits out[/]")
             return
-        answer = self._remote_decide(seat, self.remote_view(seat, "bet"),
-                                     [{"action": "bet", "label": "Bet", "min": lo, "max": hi},
-                                      {"action": "sit_out", "label": "Sit out"}],
-                                     {"action": "sit_out"})
+        answer = yield ("remote", seat, self.remote_view(seat, "bet"),
+                        [{"action": "bet", "label": "Bet", "min": lo, "max": hi},
+                         {"action": "sit_out", "label": "Sit out"}],
+                        {"action": "sit_out"})
         if answer["action"] != "bet":
             self.ui.log(f"{self._styled(seat)} [grey62]sits out this round[/]")
             return
@@ -1272,11 +1343,10 @@ class BlackjackGame:
             if s_hi < s_lo:
                 continue
             info = SIDE_BETS[key]
-            answer = self._remote_decide(
-                seat, {**self.remote_view(seat, "side_bet"), "side_bet": key},
-                [{"action": "side_bet", "label": f"{info['label']} bet", "min": s_lo, "max": s_hi},
-                 {"action": "no_side_bet", "label": f"No {info['label']}"}],
-                {"action": "no_side_bet"})
+            answer = yield ("remote", seat, {**self.remote_view(seat, "side_bet"), "side_bet": key},
+                            [{"action": "side_bet", "label": f"{info['label']} bet", "min": s_lo, "max": s_hi},
+                             {"action": "no_side_bet", "label": f"No {info['label']}"}],
+                            {"action": "no_side_bet"})
             if answer["action"] == "side_bet":
                 amount = cents(answer["amount"])
                 seat.hands[0].side_bets[key] = amount
@@ -1289,15 +1359,17 @@ class BlackjackGame:
             if not seat.current_bet:
                 continue
             net = round(seat.balance - seat.round_start_balance, 2)
-            parts = []
-            for hand, result in zip(seat.hands, seat.results):
-                parts.append(f"{result} {hand.calculate_value()}")
-            dealer = self.dealer.hands[0]
-            note = f"{', '.join(parts)} vs dealer {'bust' if dealer.is_busted() else dealer.calculate_value()}"
-            sides = [r[0] for h in seat.hands for r in h.side_results.values() if r]
-            if sides:
-                note += f"; {', '.join(sides)}"
-            self.remote.settle(seat.remote_id, net, note)
+            self.remote.settle(seat.remote_id, net, self.round_note(seat))
+
+    def round_note(self, seat: Player) -> str:
+        '''How a seat's round went, for the casino's history: "win 20 vs dealer 18; Perfect Pair".'''
+        parts = [f"{result} {hand.calculate_value()}" for hand, result in zip(seat.hands, seat.results)]
+        dealer = self.dealer.hands[0]
+        note = f"{', '.join(parts)} vs dealer {'bust' if dealer.is_busted() else dealer.calculate_value()}"
+        sides = [r[0] for h in seat.hands for r in h.side_results.values() if r]
+        if sides:
+            note += f"; {', '.join(sides)}"
+        return note
 
     #== Live views and trophies (Terminal Casino 1.4, GAME_SPEC §3.8–3.9) ==#
 
@@ -1335,9 +1407,13 @@ class BlackjackGame:
         player.trophies += new
         for trophy in new:
             self.ui.log(f"{self._styled(player)} [bold gold1]★ {esc(TROPHY_NAMES[trophy])}[/]")
+        self.award(player, new)
+
+    def award(self, player: Player, trophies: List[str]) -> None:
+        '''Tell the casino about a remote player's new trophies (the host's come back from run()).'''
         if isinstance(player, RemoteBot) and hasattr(self.remote, "award"):
             try:
-                self.remote.award(player.remote_id, new)
+                self.remote.award(player.remote_id, trophies)
             except Exception:
                 pass
 
@@ -1448,8 +1524,7 @@ class BlackjackGame:
         self.setup_round()
         self.ui.log(f"[bold gold1]── Round {self.game_num} ──[/]")
 
-        for player in self.seats:
-            self.collect_bet(player)
+        self.collect_bets()
         self.ui.set_active(None)
 
         self.deal_cards()
@@ -1480,7 +1555,7 @@ class BlackjackGame:
                 self.determine_winner(player)
                 if isinstance(player, TrainableBot):
                     player.learn_from_round(player.results[0] if player.results else "",
-                                            player.balance - player.round_start_balance, DEFAULT_BET)
+                                            player.balance - player.round_start_balance, self.default_bet)
         self.phase = "results"
         self.ui.set_active(None)
         self.push_views()
@@ -1498,8 +1573,8 @@ class BlackjackGame:
         for player in self.seats:
             self.balance_history[player.name].append(player.balance)
 
-        global LOG_GAME
-        if LOG_GAME: self.log_game()
+        if self.log_enabled:
+            self.log_game()
         self.ui.on_round_end(self)
 
     def prepare_training(self, rounds: int) -> None:
@@ -1516,7 +1591,7 @@ class BlackjackGame:
     def rebuy_broke_bots(self) -> None:
         '''Train mode: a bot that can't cover a bet gets a fresh stack so it keeps learning.'''
         for bot in self.bots:
-            if bot.balance < DEFAULT_BET:
+            if bot.balance < self.default_bet:
                 bot.balance = self.starting_balance
                 bot.rebuys = getattr(bot, "rebuys", 0) + 1
                 # rebase history so the top-up doesn't count as a winning round in the stats
@@ -1596,7 +1671,7 @@ class BlackjackGame:
             self.flush_log()
 
     def flush_log(self) -> None:
-        if not LOG_GAME or not self.log_entries:
+        if not self.log_enabled or not self.log_entries:
             return
         with open(self.log_file, "w") as file:
             json.dump(self.log_entries, file, indent=4)
